@@ -83,7 +83,7 @@
     [T.CRYSTAL]:      { solid: false, hard: 0.32, light: 6, drop: 'diamond',     name: 'クリスタル' },
     [T.LIFE_CRYSTAL]: { solid: false, hard: 0.45, light: 7, drop: 'life_crystal',name: 'ハートクリスタル' },
     [T.PLATFORM]:     { solid: false, platform: true, hard: 0.22, light: 0, drop: 'platform',  name: 'あしば' },
-    [T.WORKBENCH]:    { solid: false, platform: true, hard: 0.35, light: 1, drop: 'workbench', name: 'ワークベンチ' },
+    [T.WORKBENCH]:    { solid: false, hard: 0.35, light: 1, drop: 'workbench', name: 'ワークベンチ' },
     [T.FURNACE]:      { solid: false, hard: 0.45, light: 6, drop: 'furnace',     name: 'かまど' },
     [T.ANVIL]:        { solid: false, hard: 0.45, light: 1, drop: 'anvil',       name: 'かなとこ' },
     [T.CAMPFIRE]:     { solid: false, hard: 0.30, light: 8, drop: 'campfire',    name: 'キャンプファイヤー' },
@@ -490,13 +490,15 @@
   let worldTime = 0;
   let campfireHealTimer = 0;
   let bossDefeated = false;
+  let saveDirty = false;
+  let saveTimer = null;
 
   let activeCraftTab = 'hand';
 
   const player = {
     x: spawnX * TILE_SIZE,
     y: spawnY * TILE_SIZE,
-    w: 20, h: 28,
+    w: 18, h: 34,
     vx: 0, vy: 0,
     facing: 1,
     onGround: false,
@@ -848,7 +850,7 @@
 
   function makeBunny(x, y) {
     return {
-      kind: 'bunny', x, y, w: 18, h: 18, vx: 0, vy: 0,
+      kind: 'bunny', x, y, w: 20, h: 22, vx: 0, vy: 0,
       facing: Math.random() < 0.5 ? -1 : 1, hopTimer: 1 + Math.random() * 2, squash: 1
     };
   }
@@ -873,6 +875,12 @@
   // Cozy Lighting
   // =========================================================
   function computeLighting() {
+    // lightMap is only created by generateWorld(); a loaded save needs it too.
+    // Without this, loadGame() threw here and the save was silently discarded.
+    if (!Array.isArray(lightMap) || lightMap.length !== WORLD_H ||
+        lightMap.some(row => !row || row.length !== WORLD_W)) {
+      lightMap = Array.from({ length: WORLD_H }, () => new Uint8Array(WORLD_W));
+    }
     const queue = [];
     for (let y = 0; y < WORLD_H; y++) for (let x = 0; x < WORLD_W; x++) lightMap[y][x] = 0;
     for (let x = 0; x < WORLD_W; x++) {
@@ -912,44 +920,107 @@
   // Save / Load
   // =========================================================
   function saveGame(showMsg = false) {
+    if (!Array.isArray(world) || world.length !== WORLD_H) return false;
     try {
       const data = {
-        v: 2,
+        v: 3,
+        savedAt: Date.now(),
         world: world.map(row => Array.from(row)),
         inv, upgrades, unlockedStations, skinIndex,
-        px: player.x, py: player.y, maxHp: player.maxHp, bossDefeated
+        px: player.x, py: player.y,
+        hp: player.hp, maxHp: player.maxHp, bossDefeated,
+        selectedItem, timeOfDay, dayNightManual, soundOn
       };
-      localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+      const raw = JSON.stringify(data);
+      localStorage.setItem(SAVE_KEY, raw);
+      // Read it back so a silent storage failure is not reported as success.
+      if (localStorage.getItem(SAVE_KEY) !== raw) throw new Error('save verify failed');
+      saveDirty = false;
       if (showMsg) showToast('ほぞん したよ！ 💾');
+      return true;
     } catch (_) {
       if (showMsg) showToast('ほぞん できなかったよ');
+      return false;
     }
   }
 
+  function scheduleSave(delay = 350) {
+    saveDirty = true;
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { saveTimer = null; saveGame(false); }, delay);
+  }
+
   function loadGame() {
+    let raw = null;
     try {
-      const raw = localStorage.getItem(SAVE_KEY);
+      raw = localStorage.getItem(SAVE_KEY);
       if (!raw) return false;
       const data = JSON.parse(raw);
-      if (!data || !Array.isArray(data.world) || data.world.length !== WORLD_H) return false;
-      world = data.world.map(row => Uint8Array.from(row));
-      inv = Object.assign({}, inv, data.inv || {});
+      if (!data || !Array.isArray(data.world) || data.world.length !== WORLD_H ||
+          data.world.some(row => !Array.isArray(row) || row.length !== WORLD_W)) {
+        throw new Error('invalid save shape');
+      }
+      world = data.world.map(row => Uint8Array.from(row, v =>
+        Number.isFinite(v) ? Math.max(0, Math.min(36, Math.floor(v))) : 0));
+      inv = {};
+      if (data.inv && typeof data.inv === 'object') {
+        Object.entries(data.inv).forEach(([k, v]) => {
+          if (ITEM_DEFS[k] && Number.isFinite(v)) inv[k] = Math.max(0, Math.floor(v));
+        });
+      }
+      if (!inv.pickaxe) inv.pickaxe = 1;
+      if (!inv.sword) inv.sword = 1;
       upgrades = Object.assign({ pick: 1, sword: 1, armor: 0, boots: 0, jump: 0, wings: 0 }, data.upgrades || {});
+      Object.keys(upgrades).forEach(k => {
+        upgrades[k] = Number.isFinite(upgrades[k]) ? Math.max(0, Math.floor(upgrades[k])) : 0;
+      });
+      upgrades.pick = Math.max(1, Math.min(5, upgrades.pick));
+      upgrades.sword = Math.max(1, Math.min(5, upgrades.sword));
+      upgrades.armor = Math.min(4, upgrades.armor);
       unlockedStations = Object.assign({ workbench: true, furnace: false, anvil: false }, data.unlockedStations || {});
-      skinIndex = typeof data.skinIndex === 'number' ? data.skinIndex : 0;
-      player.x = typeof data.px === 'number' ? data.px : spawnX * TILE_SIZE;
-      player.y = typeof data.py === 'number' ? data.py : (spawnY - 1) * TILE_SIZE;
-      player.maxHp = typeof data.maxHp === 'number' ? data.maxHp : 6;
+      skinIndex = Number.isFinite(data.skinIndex) ? Math.max(0, Math.min(SKINS.length - 1, Math.floor(data.skinIndex))) : 0;
+      player.x = Number.isFinite(data.px) ? data.px : spawnX * TILE_SIZE;
+      player.y = Number.isFinite(data.py) ? data.py : (spawnY - 1) * TILE_SIZE;
+      player.x = Math.max(TILE_SIZE, Math.min((WORLD_W - 1) * TILE_SIZE - player.w, player.x));
+      player.y = Math.max(TILE_SIZE, Math.min((WORLD_H - 1) * TILE_SIZE - player.h, player.y));
+      player.maxHp = Number.isFinite(data.maxHp) ? Math.max(6, Math.min(10, Math.floor(data.maxHp))) : 6;
+      player.hp = Number.isFinite(data.hp) ? Math.max(1, Math.min(player.maxHp, Math.floor(data.hp))) : player.maxHp;
       bossDefeated = !!data.bossDefeated;
-      player.hp = player.maxHp;
+      selectedItem = ITEM_DEFS[data.selectedItem] ? data.selectedItem : 'pickaxe';
+      timeOfDay = Number.isFinite(data.timeOfDay) ? ((data.timeOfDay % 1) + 1) % 1 : 0.25;
+      dayNightManual = data.dayNightManual === 'day' || data.dayNightManual === 'night' ? data.dayNightManual : null;
+      soundOn = data.soundOn !== false;
+      // Older saves used a shorter hitbox; lift the player out of the floor if needed.
+      for (let i = 0; i < 96 && entityOverlapsSolid(player); i++) player.y -= 1;
+      if (entityOverlapsSolid(player)) {
+        player.x = spawnX * TILE_SIZE;
+        player.y = (spawnY - 1) * TILE_SIZE;
+      }
       recountChests();
       computeLighting();
       initAmbientProps();
       spawnInitialCreatures();
       return true;
     } catch (_) {
+      // Keep a copy of an unreadable save instead of silently overwriting it.
+      try {
+        if (raw && !localStorage.getItem(SAVE_KEY + '_backup')) {
+          localStorage.setItem(SAVE_KEY + '_backup', raw);
+        }
+      } catch (_) {}
       return false;
     }
+  }
+
+  function entityOverlapsSolid(ent) {
+    const left = Math.floor((ent.x + 1) / TILE_SIZE);
+    const right = Math.floor((ent.x + ent.w - 1) / TILE_SIZE);
+    const top = Math.floor((ent.y + 1) / TILE_SIZE);
+    const bottom = Math.floor((ent.y + ent.h - 1) / TILE_SIZE);
+    for (let ty = top; ty <= bottom; ty++) {
+      for (let tx = left; tx <= right; tx++) if (isSolid(tx, ty)) return true;
+    }
+    return false;
   }
 
   // =========================================================
@@ -1062,6 +1133,7 @@
       if (id === T.LEAVES && Math.random() < 0.25) spawnDrop(cx, cy, 'apple', 1);
     }
     computeLighting();
+    scheduleSave();
   }
 
   function tryPlaceBlock(tx, ty) {
@@ -1091,6 +1163,7 @@
     spawnParticles((tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, '#fff3b0', 5, 60);
     computeLighting();
     renderHotbar();
+    scheduleSave();
     return true;
   }
 
@@ -1186,6 +1259,7 @@
       selectedItem = 'sword';
       renderHotbar();
       updateHudStats();
+      scheduleSave();
       return;
     }
     if (def.type === 'life_crystal') {
@@ -1213,6 +1287,7 @@
       showToast('おいしかったね！ ❤️');
       updateHudStats();
       renderHotbar();
+      scheduleSave();
     }
   }
 
@@ -1221,8 +1296,8 @@
   // =========================================================
   function screenToTile(clientX, clientY) {
     const rect = canvas.getBoundingClientRect();
-    const wx = (clientX - rect.left) / zoom + cam.x;
-    const wy = (clientY - rect.top) / zoom + cam.y;
+    const wx = (clientX - rect.left) / zoom + Math.floor(cam.x);
+    const wy = (clientY - rect.top) / zoom + Math.floor(cam.y);
     return { tx: Math.floor(wx / TILE_SIZE), ty: Math.floor(wy / TILE_SIZE), wx, wy };
   }
 
@@ -1350,10 +1425,10 @@
   // =========================================================
   function moveWithCollisions(ent, dt) {
     ent.x += ent.vx * dt;
-    const topT = Math.floor((ent.y + 2) / TILE_SIZE);
-    const botT = Math.floor((ent.y + ent.h - 2) / TILE_SIZE);
+    const topT = Math.floor((ent.y + 1) / TILE_SIZE);
+    const botT = Math.floor((ent.y + ent.h - 1) / TILE_SIZE);
     if (ent.vx > 0) {
-      const rightT = Math.floor((ent.x + ent.w) / TILE_SIZE);
+      const rightT = Math.floor((ent.x + ent.w - 0.01) / TILE_SIZE);
       for (let ty = topT; ty <= botT; ty++) {
         if (isSolid(rightT, ty)) {
           if (ent === player && ty === botT && !isSolid(rightT, ty - 1) && !isSolid(rightT, ty - 2) && ent.onGround) {
@@ -1363,7 +1438,7 @@
         }
       }
     } else if (ent.vx < 0) {
-      const leftT = Math.floor(ent.x / TILE_SIZE);
+      const leftT = Math.floor((ent.x + 0.01) / TILE_SIZE);
       for (let ty = topT; ty <= botT; ty++) {
         if (isSolid(leftT, ty)) {
           if (ent === player && ty === botT && !isSolid(leftT, ty - 1) && !isSolid(leftT, ty - 2) && ent.onGround) {
@@ -1379,11 +1454,11 @@
     const wasOnGround = ent.onGround;
     ent.onGround = false;
     ent.y += ent.vy * dt;
-    const leftT = Math.floor((ent.x + 2) / TILE_SIZE);
-    const rightT = Math.floor((ent.x + ent.w - 2) / TILE_SIZE);
+    const leftT = Math.floor((ent.x + 1) / TILE_SIZE);
+    const rightT = Math.floor((ent.x + ent.w - 1) / TILE_SIZE);
 
     if (ent.vy >= 0) {
-      const botT2 = Math.floor((ent.y + ent.h) / TILE_SIZE);
+      const botT2 = Math.floor((ent.y + ent.h - 0.01) / TILE_SIZE);
       for (let tx = leftT; tx <= rightT; tx++) {
         const hitSolid = isSolid(tx, botT2);
         const hitPlat = isPlatform(tx, botT2) && prevBottom <= botT2 * TILE_SIZE + 6;
@@ -1394,7 +1469,7 @@
         }
       }
     } else {
-      const topT2 = Math.floor(ent.y / TILE_SIZE);
+      const topT2 = Math.floor((ent.y + 0.01) / TILE_SIZE);
       for (let tx = leftT; tx <= rightT; tx++) {
         if (isSolid(tx, topT2)) { ent.y = (topT2 + 1) * TILE_SIZE; ent.vy = 0; break; }
       }
@@ -1568,6 +1643,7 @@
         else SFX.tap();
         updateHudStats();
         renderHotbar();
+        scheduleSave();
         drops.splice(i, 1);
       }
     }
@@ -1848,7 +1924,7 @@
     ctx.save(); ctx.translate(s.x + s.w / 2, s.y + s.h); ctx.scale(s.squash, 1 / s.squash);
     ctx.fillStyle = 'rgba(0,0,0,0.2)'; ctx.beginPath(); ctx.ellipse(0, 0, 26, 5, 0, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = s.hurtTimer > 0 ? '#fff' : s.pal.body;
-    ctx.beginPath(); ctx.arc(0, -14, 26, Math.PI, 0, false); ctx.lineTo(26, -4); ctx.quadraticCurveTo(0, 4, -26, -4); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.arc(0, -14, 26, Math.PI, 0, false); ctx.lineTo(26, -2); ctx.quadraticCurveTo(0, 1, -26, -2); ctx.closePath(); ctx.fill();
     ctx.fillStyle = s.pal.hi; ctx.beginPath(); ctx.ellipse(-10, -26, 9, 4.5, -0.4, 0, Math.PI * 2); ctx.fill();
     // Cute golden crown!
     ctx.fillStyle = '#ffd026'; ctx.strokeStyle = '#b87d00'; ctx.lineWidth = 2;
@@ -1906,7 +1982,7 @@
     ctx.save(); ctx.translate(s.x + s.w / 2, s.y + s.h); ctx.scale(s.squash, 1 / s.squash);
     ctx.fillStyle = 'rgba(0,0,0,0.16)'; ctx.beginPath(); ctx.ellipse(0, 0, s.w * 0.48, 3, 0, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = s.hurtTimer > 0 ? '#fff' : s.pal.body;
-    ctx.beginPath(); ctx.arc(0, -6, 12, Math.PI, 0, false); ctx.lineTo(12, -2); ctx.quadraticCurveTo(0, 2, -12, -2); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.arc(0, -6, 12, Math.PI, 0, false); ctx.lineTo(12, -1); ctx.quadraticCurveTo(0, 1, -12, -1); ctx.closePath(); ctx.fill();
     ctx.fillStyle = s.pal.hi; ctx.beginPath(); ctx.ellipse(-4, -12, 4, 2.2, -0.4, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = '#2d1c12'; ctx.beginPath(); ctx.arc(-4, -6, 2.2, 0, Math.PI * 2); ctx.arc(4, -6, 2.2, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(-4.7, -6.7, 0.9, 0, Math.PI * 2); ctx.arc(3.3, -6.7, 0.9, 0, Math.PI * 2); ctx.fill();
@@ -1918,7 +1994,7 @@
     ctx.fillStyle = '#fff8f0'; ctx.fillRect(-5, -22, 4, 10); ctx.fillRect(1, -22, 4, 10);
     ctx.fillStyle = '#ffb3c6'; ctx.fillRect(-4, -20, 2, 6); ctx.fillRect(2, -20, 2, 6);
     ctx.fillStyle = '#fff8f0'; ctx.beginPath(); ctx.roundRect(-8, -14, 16, 13, 6); ctx.fill();
-    ctx.beginPath(); ctx.arc(-8, -5, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(-6, -5, 3, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = '#3d2817'; ctx.beginPath(); ctx.arc(4, -9, 1.8, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = '#ff85a1'; ctx.beginPath(); ctx.arc(7, -6, 1.4, 0, Math.PI * 2); ctx.fill();
     ctx.restore();
@@ -1940,11 +2016,11 @@
 
     const legSwing = Math.sin(player.walkAnim) * 4;
     ctx.fillStyle = skin.pants;
-    ctx.fillRect(-6, -8, 5, 8 + Math.max(0, legSwing * 0.4));
-    ctx.fillRect(1, -8, 5, 8 + Math.max(0, -legSwing * 0.4));
+    ctx.fillRect(-6, -8, 5, 8);
+    ctx.fillRect(1, -8, 5, 8);
     ctx.fillStyle = upgrades.boots ? '#4cc9f0' : '#5a321a';
-    ctx.fillRect(-6, -2 + legSwing * 0.3, 6, 3);
-    ctx.fillRect(1, -2 - legSwing * 0.3, 6, 3);
+    ctx.fillRect(-6, -3 - Math.max(0, legSwing * 0.3), 6, 3);
+    ctx.fillRect(1, -3 - Math.max(0, -legSwing * 0.3), 6, 3);
 
     // Armor tint!
     const armCols = [skin.shirt, '#c88e52', '#a4adb8', '#e6eef7', '#ffd026'];
@@ -1953,9 +2029,9 @@
 
     ctx.fillStyle = '#ffe0bd'; ctx.beginPath(); ctx.roundRect(-8, -32, 16, 15, 5); ctx.fill();
     ctx.fillStyle = skin.hair; ctx.fillRect(-9, -32, 18, 6); ctx.fillRect(-9, -29, 4, 8);
-    ctx.fillStyle = skin.hat; ctx.beginPath(); ctx.roundRect(-9, -35, 18, 6, 3); ctx.fill();
+    ctx.fillStyle = skin.hat; ctx.beginPath(); ctx.roundRect(-9, -34, 18, 6, 3); ctx.fill();
     ctx.fillRect(2, -31, 9, 3);
-    if (upgrades.armor >= 4) { ctx.fillStyle = '#ffe066'; ctx.fillRect(-6, -38, 12, 4); } // Golden crown!
+    if (upgrades.armor >= 4) { ctx.fillStyle = '#ffe066'; ctx.fillRect(-6, -34, 12, 4); } // Golden crown!
 
     if (player.blinkTimer > 0) {
       ctx.fillStyle = '#2d1c12'; ctx.fillRect(1, -24, 3, 4);
@@ -2135,7 +2211,7 @@
       btn.addEventListener('click', () => {
         ensureAudio(); SFX.tap();
         if ((def.type === 'food' || def.type === 'life_crystal' || def.type === 'summon') && selectedItem === key) useConsumable(key);
-        else { selectedItem = key; renderHotbar(); }
+        else { selectedItem = key; renderHotbar(); scheduleSave(); }
       });
       bar.appendChild(btn);
     });
@@ -2263,6 +2339,7 @@
     btn.addEventListener('click', () => {
       ensureAudio(); SFX.tap();
       skinIndex = Number(btn.dataset.skin) || 0;
+      scheduleSave();
       document.querySelectorAll('#charPicker .char-choice').forEach(b => b.classList.remove('selected'));
       btn.classList.add('selected');
     });
@@ -2271,6 +2348,7 @@
   document.getElementById('startBtn').addEventListener('click', () => {
     ensureAudio(); SFX.chest();
     gameStarted = true;
+    saveGame(false);
     document.getElementById('titleOverlay').classList.add('hidden');
     updateHudStats(); renderHotbar();
     showToast('ぼうけん しゅっぱつ！ ✨');
@@ -2292,6 +2370,7 @@
     const btn = document.getElementById('timeToggleBtn');
     if (isNight()) { dayNightManual = 'day'; btn.textContent = '☀️'; showToast('あさ に なったよ！ ☀️'); }
     else { dayNightManual = 'night'; btn.textContent = '🌙'; showToast('よる！ ながれぼし さがそう ⭐'); }
+    scheduleSave();
   });
 
   const goHome = () => {
@@ -2300,6 +2379,7 @@
     player.vx = 0; player.vy = 0;
     spawnSparkles(player.x + player.w/2, player.y + player.h/2, 14);
     showToast('おうちへ もどったよ！ 🏠');
+    scheduleSave();
   };
   document.getElementById('homeBtn').addEventListener('click', goHome);
 
@@ -2307,6 +2387,7 @@
     soundOn = !soundOn;
     document.getElementById('soundBtn').textContent = soundOn ? '🔊' : '🔇';
     if (soundOn) { ensureAudio(); SFX.tap(); }
+    scheduleSave();
   });
 
   document.getElementById('menuBtn').addEventListener('click', () => {
@@ -2327,7 +2408,7 @@
   document.getElementById('confirmResetYes').addEventListener('click', () => {
     SFX.chest();
     try { localStorage.removeItem(SAVE_KEY); } catch (_) {}
-    generateWorld(); updateHudStats(); renderHotbar();
+    generateWorld(); updateHudStats(); renderHotbar(); saveGame(false);
     gamePaused = false; document.getElementById('menuOverlay').classList.add('hidden');
     showToast('あたらしい せかいが できたよ！ 🌱');
   });
@@ -2347,11 +2428,19 @@
     rafId = requestAnimationFrame(loop);
   }
 
-  setInterval(() => { if (gameStarted) saveGame(false); }, 30000);
+  setInterval(() => { if (gameStarted) saveGame(false); }, 5000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') saveGame(false);
+  });
+  window.addEventListener('pagehide', () => saveGame(false));
+  window.addEventListener('beforeunload', () => saveGame(false));
+  window.addEventListener('blur', () => { if (gameStarted) saveGame(false); });
 
   window.addEventListener('load', () => {
     if (!loadGame()) generateWorld();
     updateHudStats(); renderHotbar();
+    document.getElementById('soundBtn').textContent = soundOn ? '🔊' : '🔇';
+    document.getElementById('timeToggleBtn').textContent = isNight() ? '🌙' : '☀️';
     cam.x = Math.max(0, player.x + player.w / 2 - (viewW / zoom) / 2);
     cam.y = Math.max(0, player.y + player.h / 2 - (viewH / zoom) / 2 - 14);
     document.querySelectorAll('#charPicker .char-choice').forEach(b => b.classList.toggle('selected', Number(b.dataset.skin) === skinIndex));
