@@ -490,6 +490,9 @@
   let worldTime = 0;
   let campfireHealTimer = 0;
   let bossDefeated = false;
+  let village = null;
+  let villagePending = false;
+  let villageJustInstalled = false;
   let saveDirty = false;
   let saveTimer = null;
 
@@ -533,6 +536,7 @@
   let selectedItem = 'pickaxe';
 
   let entities = [];
+  let villagers = [];
   let drops = [];
   let particles = [];
   let projectiles = []; // Star sword fallen stars!
@@ -756,6 +760,10 @@
       world[s.y - 1][s.x + 2] = T.TORCH;
     });
 
+    village = buildVillageInNewWorld();
+    villagePending = false;
+    villageJustInstalled = false;
+
     recountChests();
     computeLighting();
 
@@ -784,6 +792,7 @@
 
     initAmbientProps();
     spawnInitialCreatures();
+    spawnVillagers();
   }
 
   function recountChests() {
@@ -822,9 +831,10 @@
 
   function spawnInitialCreatures() {
     entities = [];
-    const spots = [-24, -17, 16, 24, 38, -36, 48, -50, 60];
+    const spots = [-64, -17, 16, 24, 38, 48, 60, 68, -72];
     spots.forEach((off, i) => {
       const tx = Math.max(5, Math.min(WORLD_W - 6, spawnX + off));
+      if (isInVillageTile(tx)) return;
       const sy = findSurfaceY(tx);
       if (i % 3 === 0) entities.push(makeBunny(tx * TILE_SIZE, (sy - 1) * TILE_SIZE));
       else entities.push(makeSlime(tx * TILE_SIZE, (sy - 1) * TILE_SIZE, ['green', 'blue', 'pink'][i % 3]));
@@ -869,6 +879,353 @@
       squash: 1,
       spawnCooldown: 3
     };
+  }
+
+  // =========================================================
+  // Village & Villagers
+  // Villagers live in their own array, not `entities`, so they never
+  // consume enemy spawn slots and sword/star/contact damage ignores them.
+  // =========================================================
+  const VILLAGE_WIDTH = 34;
+  const VILLAGE_PREFERRED_CENTER = 48;
+  const ARTIFICIAL_TILES = new Set([
+    T.PLANKS, T.BRICK, T.STONE_BRICK, T.GLASS, T.GOLD_BLOCK,
+    T.CHEST, T.CHEST_OPEN, T.BED, T.TORCH, T.PLATFORM,
+    T.WORKBENCH, T.FURNACE, T.ANVIL, T.CAMPFIRE, T.CLOUD
+  ]);
+  const NATURAL_CLEARABLE_TILES = new Set([
+    T.WOOD, T.LEAVES, T.FLOWER, T.SUNFLOWER, T.MUSHROOM,
+    T.DIRT, T.GRASS, T.STONE, T.SAND, T.WATER
+  ]);
+  // Appearance only: no job labels or name tags are drawn in game.
+  const VILLAGER_STYLES = [
+    { robe: '#749048', trim: '#506830', hat: 'straw', apron: null,
+      lines: ['おはな、きれいに さいたね。', 'きょうも いい おてんき！', 'はたけの おやさい、すくすく そだってるよ。'] },
+    { robe: '#6e5a4c', trim: '#3d3d46', hat: 'cap', apron: '#3f3f49',
+      lines: ['カンカン！ いい おとだね。', 'つよい どうぐは たいせつに ね。', 'ひの そばは あったかいよ。'] },
+    { robe: '#8060aa', trim: '#5c4084', hat: 'book', apron: null, glasses: true,
+      lines: ['ほんの におい、すきなんだ。', 'むらの おはなし、ききたい？', 'しずかな ひるさがりだね。'] },
+    { robe: '#c47448', trim: '#fff0d6', hat: 'chef', apron: '#fff4e0',
+      lines: ['あまい においが するでしょ？', 'やきたての パン、いいね。', 'おなかが すいたら むらへ おいで。'] }
+  ];
+  const VILLAGER_GREETINGS = ['こんにちは！', 'やあ、ぼうけんしゃさん！', 'むらへ ようこそ！', 'きょうも げんきだね。'];
+
+  function villageLayout(centerX, groundY) {
+    const left = centerX - 17;
+    const right = centerX + 16;
+    const houseStarts = [left + 4, left + 12, left + 25];
+    return {
+      version: 1,
+      centerX,
+      groundY,
+      left,
+      right,
+      farmX: left,
+      plazaX: left + 19,
+      wellX: left + 22,
+      houses: houseStarts.map(x => ({ x, y: groundY, w: 7, doorX: x + 3 }))
+    };
+  }
+
+  function sanitizeVillage(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const centerX = Math.floor(raw.centerX);
+    const groundY = Math.floor(raw.groundY);
+    if (!Number.isFinite(centerX) || !Number.isFinite(groundY)) return null;
+    if (centerX < 20 || centerX > WORLD_W - 20 || groundY < 18 || groundY > 40) return null;
+    // Re-derive the layout from the saved anchor; never rebuild tiles here.
+    return villageLayout(centerX, groundY);
+  }
+
+  function villageBlueprint(meta) {
+    const cells = new Map();
+    const G = meta.groundY;
+    const set = (x, y, tile) => {
+      if (x >= 1 && x < WORLD_W - 1 && y >= 1 && y < WORLD_H - 1) cells.set(`${x},${y}`, { x, y, tile });
+    };
+
+    // Ground and a shallow foundation. Nothing deeper is touched.
+    for (let x = meta.left; x <= meta.right; x++) {
+      let ground = T.SAND;
+      if (x >= meta.farmX && x <= meta.farmX + 3) ground = T.DIRT;
+      else if (x >= meta.plazaX && x <= meta.plazaX + 5) ground = T.STONE_BRICK;
+      else if (x >= meta.right - 1) ground = T.GRASS;
+      set(x, G, ground);
+      set(x, G + 1, T.DIRT);
+      set(x, G + 2, (x >= meta.plazaX && x <= meta.plazaX + 5) ? T.STONE : T.DIRT);
+    }
+    // Entry steps on both sides.
+    set(meta.left - 1, G + 1, T.STONE_BRICK);
+    set(meta.left - 2, G + 2, T.STONE_BRICK);
+    set(meta.right + 1, G - 1, T.STONE_BRICK);
+    set(meta.right + 2, G - 2, T.STONE_BRICK);
+
+    // Farm crops and flower beds (non-solid decoration).
+    set(meta.farmX, G - 1, T.FLOWER);
+    set(meta.farmX + 1, G - 1, T.SUNFLOWER);
+    set(meta.farmX + 2, G - 1, T.FLOWER);
+    set(meta.farmX + 3, G - 1, T.SUNFLOWER);
+    set(meta.right - 1, G - 1, T.FLOWER);
+    set(meta.right, G - 1, T.SUNFLOWER);
+
+    // Three houses. Side openings at G-2/G-1 are the doorways; the
+    // back wall and door arch are drawn behind the tiles.
+    const houseFloors = [T.PLANKS, T.STONE_BRICK, T.PLANKS];
+    const houseWalls = [T.PLANKS, T.STONE_BRICK, T.PLANKS];
+    const houseRoofs = [T.BRICK, T.STONE_BRICK, T.BRICK];
+    meta.houses.forEach((house, i) => {
+      const x0 = house.x;
+      for (let x = x0; x < x0 + house.w; x++) set(x, G, houseFloors[i]);
+      for (const x of [x0, x0 + house.w - 1]) {
+        set(x, G - 4, houseWalls[i]);
+        set(x, G - 3, T.GLASS);
+        set(x, G - 2, T.AIR);
+        set(x, G - 1, T.AIR);
+      }
+      for (let x = x0 + 1; x < x0 + house.w - 1; x++) {
+        for (let y = G - 4; y <= G - 1; y++) set(x, y, T.AIR);
+      }
+      for (let x = x0 - 1; x <= x0 + house.w; x++) set(x, G - 5, houseRoofs[i]);
+      for (let x = x0; x < x0 + house.w; x++) set(x, G - 6, houseRoofs[i]);
+      for (let x = x0 + 2; x <= x0 + 4; x++) set(x, G - 7, houseRoofs[i]);
+      set(x0 + 3, G - 3, T.TORCH);
+      if (i === 0) { set(x0 + 1, G - 1, T.BED); set(x0 + 5, G - 1, T.CAMPFIRE); }
+      if (i === 1) { set(x0 + 1, G - 1, T.WORKBENCH); set(x0 + 5, G - 1, T.BED); }
+      if (i === 2) { set(x0 + 1, G - 1, T.FURNACE); set(x0 + 3, G - 1, T.ANVIL); set(x0 + 5, G - 1, T.BED); }
+    });
+
+    // Well: wooden posts and roof are non-solid, so the plaza stays walkable.
+    set(meta.wellX - 1, G - 1, T.WOOD);
+    set(meta.wellX - 1, G - 2, T.WOOD);
+    set(meta.wellX + 1, G - 1, T.WOOD);
+    set(meta.wellX + 1, G - 2, T.WOOD);
+    for (let x = meta.wellX - 2; x <= meta.wellX + 2; x++) set(x, G - 3, T.PLANKS);
+    set(meta.wellX, G - 2, T.TORCH);
+
+    // Street lamps.
+    for (const x of [meta.left + 11, meta.plazaX, meta.right - 2]) {
+      set(x, G - 1, T.WOOD);
+      set(x, G - 2, T.WOOD);
+      set(x, G - 3, T.TORCH);
+    }
+    return cells;
+  }
+
+  function villageSurfaceY(tx) {
+    for (let y = 12; y < WORLD_H - 2; y++) if (isSolid(tx, y)) return y;
+    return 28;
+  }
+
+  function evaluateVillageCandidate(centerX) {
+    const left = centerX - 17;
+    const right = centerX + 16;
+    const surfaces = [];
+    for (let x = left; x <= right; x++) surfaces.push(villageSurfaceY(x));
+    surfaces.sort((a, b) => a - b);
+    const groundY = Math.max(24, Math.min(32, surfaces[Math.floor(surfaces.length / 2)]));
+    const meta = villageLayout(centerX, groundY);
+    const cells = villageBlueprint(meta);
+    let hardConflicts = 0;
+    let softConflicts = 0;
+
+    for (const cell of cells.values()) {
+      const existing = getTile(cell.x, cell.y);
+      if (ARTIFICIAL_TILES.has(existing) && existing !== cell.tile) hardConflicts++;
+    }
+    for (let x = left; x <= right; x++) {
+      for (let y = groundY - 10; y < groundY; y++) {
+        if (cells.has(`${x},${y}`)) continue;
+        if (!ARTIFICIAL_TILES.has(getTile(x, y))) continue;
+        softConflicts += y >= groundY - 2 ? 8 : (y >= groundY - 6 ? 3 : 1);
+      }
+    }
+    // Never build through the player.
+    const pLeft = Math.floor(player.x / TILE_SIZE);
+    const pRight = Math.floor((player.x + player.w - 1) / TILE_SIZE);
+    const pTop = Math.floor(player.y / TILE_SIZE);
+    const pBottom = Math.floor((player.y + player.h - 1) / TILE_SIZE);
+    if (pRight >= left - 2 && pLeft <= right + 2 && pBottom >= groundY - 7 && pTop <= groundY + 2) {
+      hardConflicts += 100;
+    }
+    let flatten = 0;
+    for (let x = left; x <= right; x++) flatten += Math.min(6, Math.abs(villageSurfaceY(x) - groundY));
+    const score = hardConflicts * 1000 + softConflicts * 4 + flatten * 2 +
+      Math.abs(centerX - VILLAGE_PREFERRED_CENTER) * 3;
+    return { meta, cells, hardConflicts, softConflicts, score };
+  }
+
+  function applyVillageBlueprint(candidate) {
+    const { meta, cells } = candidate;
+    const G = meta.groundY;
+    // Clear only natural growth/terrain in the village airspace.
+    // Artificial tiles outside the exact blueprint are preserved.
+    for (let x = meta.left; x <= meta.right; x++) {
+      for (let y = G - 10; y < G; y++) {
+        if (NATURAL_CLEARABLE_TILES.has(world[y][x])) world[y][x] = T.AIR;
+      }
+    }
+    for (const cell of cells.values()) {
+      const existing = world[cell.y][cell.x];
+      if (ARTIFICIAL_TILES.has(existing) && existing !== cell.tile) continue; // safety net
+      world[cell.y][cell.x] = cell.tile;
+    }
+    return meta;
+  }
+
+  function buildVillageInNewWorld() {
+    const meta = villageLayout(VILLAGE_PREFERRED_CENTER, 28);
+    return applyVillageBlueprint({ meta, cells: villageBlueprint(meta) });
+  }
+
+  // Existing-save migration: build once, only where no player-made
+  // block would be overwritten. If every candidate conflicts, hold off.
+  function installVillageInExistingWorld() {
+    let best = null;
+    for (let centerX = 30; centerX <= 60; centerX++) {
+      const candidate = evaluateVillageCandidate(centerX);
+      if (!best || candidate.score < best.score) best = candidate;
+    }
+    if (!best || best.hardConflicts > 0) {
+      village = null;
+      villagePending = true;
+      return false;
+    }
+    village = applyVillageBlueprint(best);
+    villagePending = false;
+    return true;
+  }
+
+  function isInVillageTile(tx, ty = null) {
+    if (!village) return false;
+    if (tx < village.left - 2 || tx > village.right + 2) return false;
+    if (ty === null) return true;
+    return ty >= village.groundY - 10 && ty <= village.groundY + 2;
+  }
+
+  function makeVillager(styleIndex, homeIndex, tileX) {
+    const house = village.houses[homeIndex];
+    return {
+      kind: 'villager',
+      styleIndex,
+      homeIndex,
+      x: tileX * TILE_SIZE + 2,
+      y: village.groundY * TILE_SIZE - 57,
+      w: 29, h: 57,
+      vx: 0, vy: 0,
+      facing: styleIndex % 2 === 0 ? 1 : -1,
+      onGround: false,
+      walkAnim: Math.random() * 6.28,
+      blinkTimer: 1 + Math.random() * 3,
+      waitTimer: Math.random() * 2,
+      targetX: (house.doorX + 0.5) * TILE_SIZE,
+      mode: isNight() ? 'night' : 'day',
+      speech: '',
+      speechTimer: 0,
+      speechCooldown: 4 + Math.random() * 8,
+      lineIndex: 0,
+      stuckTimer: 0,
+      lastX: tileX * TILE_SIZE
+    };
+  }
+
+  function spawnVillagers() {
+    villagers = [];
+    if (!village) return;
+    const night = isNight();
+    const homes = [0, 1, 2, 1];
+    const dayTiles = [village.farmX + 2, village.plazaX + 1, village.houses[2].doorX, village.wellX + 3];
+    for (let i = 0; i < 4; i++) {
+      const home = village.houses[homes[i]];
+      const tileX = night ? home.doorX : dayTiles[i];
+      villagers.push(makeVillager(i, homes[i], tileX));
+    }
+  }
+
+  function villagerTalk(v, greeting = false) {
+    const style = VILLAGER_STYLES[v.styleIndex];
+    if (isNight() && v.mode === 'night') v.speech = 'おやすみ…💤';
+    else if (greeting) v.speech = VILLAGER_GREETINGS[Math.floor(Math.random() * VILLAGER_GREETINGS.length)];
+    else {
+      v.speech = style.lines[v.lineIndex % style.lines.length];
+      v.lineIndex++;
+    }
+    v.speechTimer = 2.8;
+    v.speechCooldown = 16 + Math.random() * 10;
+    v.waitTimer = Math.max(v.waitTimer, 1.6);
+    const pc = playerCenter();
+    v.facing = pc.x >= v.x + v.w / 2 ? 1 : -1;
+    if (typeof SFX !== 'undefined' && SFX.tap) SFX.tap();
+  }
+
+  function updateVillagers(dt) {
+    if (!village || villagers.length === 0) return;
+    const night = isNight();
+    const pc = playerCenter();
+    for (const v of villagers) {
+      v.blinkTimer -= dt;
+      if (v.blinkTimer < -0.14) v.blinkTimer = 2 + Math.random() * 3;
+      if (v.speechTimer > 0) v.speechTimer -= dt;
+      if (v.speechCooldown > 0) v.speechCooldown -= dt;
+      if (v.waitTimer > 0) v.waitTimer -= dt;
+
+      const home = village.houses[v.homeIndex];
+      const homeX = (home.doorX + 0.5) * TILE_SIZE;
+      const mode = night ? 'night' : 'day';
+      if (v.mode !== mode) {
+        v.mode = mode;
+        v.waitTimer = 0;
+        v.targetX = night ? homeX : (village.plazaX + 2.5) * TILE_SIZE;
+      }
+
+      const centerX = v.x + v.w / 2;
+      const dx = v.targetX - centerX;
+      const arrived = Math.abs(dx) < 5;
+      if (arrived && v.waitTimer <= 0) {
+        if (night) {
+          v.waitTimer = 3 + Math.random() * 4;
+          v.targetX = homeX + (Math.random() - 0.5) * TILE_SIZE;
+        } else {
+          const spots = [
+            village.farmX + 1.5, village.houses[0].doorX + 0.5,
+            village.plazaX + 1.5, village.wellX + 3.5,
+            village.houses[2].doorX + 0.5, village.right - 2.5,
+            village.houses[1].doorX + 0.5
+          ];
+          v.targetX = spots[Math.floor(Math.random() * spots.length)] * TILE_SIZE;
+          v.waitTimer = 2 + Math.random() * 4;
+        }
+      }
+
+      let targetVx = 0;
+      if (!arrived && v.speechTimer <= 0) {
+        v.facing = dx >= 0 ? 1 : -1;
+        targetVx = v.facing * (night ? 58 : 42);
+      }
+      v.vx += (targetVx - v.vx) * Math.min(1, dt * 10);
+      if (Math.abs(v.vx) < 2 && targetVx === 0) v.vx = 0;
+      v.vy += 720 * dt;
+      if (v.vy > 420) v.vy = 420;
+      const beforeX = v.x;
+      moveWithCollisions(v, dt);
+      const minX = (village.left + 0.2) * TILE_SIZE;
+      const maxX = (village.right + 0.8) * TILE_SIZE - v.w;
+      v.x = Math.max(minX, Math.min(maxX, v.x));
+      if (Math.abs(v.vx) > 8 && v.onGround) v.walkAnim += dt * 9;
+
+      // Hop over a one-block obstacle the player may have placed.
+      if (targetVx !== 0 && Math.abs(v.x - beforeX) < 0.05 && v.onGround) {
+        v.stuckTimer += dt;
+        if (v.stuckTimer > 0.45) {
+          v.vy = -285;
+          v.stuckTimer = 0;
+        }
+      } else v.stuckTimer = 0;
+
+      const distToPlayer = Math.hypot(pc.x - (v.x + v.w / 2), pc.y - (v.y + v.h / 2));
+      if (gameStarted && distToPlayer < 78 && v.speechTimer <= 0 && v.speechCooldown <= 0) {
+        villagerTalk(v, true);
+      }
+    }
   }
 
   // =========================================================
@@ -923,13 +1280,22 @@
     if (!Array.isArray(world) || world.length !== WORLD_H) return false;
     try {
       const data = {
-        v: 3,
+        v: 4,
         savedAt: Date.now(),
         world: world.map(row => Array.from(row)),
         inv, upgrades, unlockedStations, skinIndex,
         px: player.x, py: player.y,
         hp: player.hp, maxHp: player.maxHp, bossDefeated,
-        selectedItem, timeOfDay, dayNightManual, soundOn
+        selectedItem, timeOfDay, dayNightManual, soundOn,
+        village: village ? {
+          version: 1,
+          centerX: village.centerX,
+          groundY: village.groundY,
+          left: village.left,
+          right: village.right,
+          houses: village.houses
+        } : null,
+        villagePending
       };
       const raw = JSON.stringify(data);
       localStorage.setItem(SAVE_KEY, raw);
@@ -990,6 +1356,17 @@
       timeOfDay = Number.isFinite(data.timeOfDay) ? ((data.timeOfDay % 1) + 1) % 1 : 0.25;
       dayNightManual = data.dayNightManual === 'day' || data.dayNightManual === 'night' ? data.dayNightManual : null;
       soundOn = data.soundOn !== false;
+      villageJustInstalled = false;
+      if (data.village) {
+        village = sanitizeVillage(data.village);
+        // A present-but-invalid village record means "do not rebuild":
+        // rebuilding could erase changes the player made to the village.
+        villagePending = !village;
+      } else {
+        village = null;
+        villagePending = false;
+        villageJustInstalled = installVillageInExistingWorld();
+      }
       // Older saves used a shorter hitbox; lift the player out of the floor if needed.
       for (let i = 0; i < 96 && entityOverlapsSolid(player); i++) player.y -= 1;
       if (entityOverlapsSolid(player)) {
@@ -1000,6 +1377,7 @@
       computeLighting();
       initAmbientProps();
       spawnInitialCreatures();
+      spawnVillagers();
       return true;
     } catch (_) {
       // Keep a copy of an unreadable save instead of silently overwriting it.
@@ -1318,6 +1696,12 @@
     }
 
     if (id === T.CHEST && inReach(tx, ty)) { openChest(tx, ty); return; }
+
+    for (const v of villagers) {
+      const tapped = wx >= v.x - 8 && wx <= v.x + v.w + 8 && wy >= v.y - 10 && wy <= v.y + v.h + 4;
+      const near = Math.hypot(wx - pc.x, wy - pc.y) <= TILE_SIZE * 8;
+      if (tapped && near) { villagerTalk(v, false); return; }
+    }
 
     for (const ent of entities) {
       const hitR = ent.kind === 'boss' ? 46 : 36;
@@ -1706,6 +2090,9 @@
       }
     }
 
+    updateVillagers(dt);
+
+    // `entities` excludes villagers, so the enemy cap is unaffected.
     if (entities.length < 9 && Math.random() < dt * 0.14) {
       const pty = Math.floor(pc.y / TILE_SIZE);
       const ptx = Math.floor(pc.x / TILE_SIZE);
@@ -1724,7 +2111,9 @@
         const side = Math.random() < 0.5 ? -1 : 1;
         const tx = Math.max(4, Math.min(WORLD_W - 5, ptx + side * (16 + Math.floor(Math.random() * 10))));
         const sy = findSurfaceY(tx);
-        if (Math.random() < 0.3) entities.push(makeBunny(tx * TILE_SIZE, (sy - 1) * TILE_SIZE));
+        if (isInVillageTile(tx, sy)) {
+          // Keep the village peaceful: no ambient spawns inside it.
+        } else if (Math.random() < 0.3) entities.push(makeBunny(tx * TILE_SIZE, (sy - 1) * TILE_SIZE));
         else entities.push(makeSlime(tx * TILE_SIZE, (sy - 1) * TILE_SIZE, ['green','blue','pink'][Math.floor(Math.random()*3)]));
       }
     }
@@ -1844,6 +2233,8 @@
     ctx.fillStyle = '#d9b17c';
     for (let row = 0; row < 4; row++) ctx.fillRect((hx + 1) * TILE_SIZE, (hy - 4 + row) * TILE_SIZE, 9 * TILE_SIZE, 2);
 
+    drawVillageBackground();
+
     for (let y = startY; y <= endY; y++) {
       for (let x = startX; x <= endX; x++) {
         const id = world[y][x];
@@ -1908,7 +2299,9 @@
     });
 
     entities.forEach(e => { if (e.kind === 'boss') drawKingSlime(e); else if (e.kind === 'slime') drawSlime(e); else drawBunny(e); });
+    villagers.forEach(drawVillager);
     drawPlayer();
+    villagers.forEach(drawVillagerSpeech);
 
     particles.forEach(p => {
       const a = Math.max(0, p.life / p.maxLife);
@@ -1997,6 +2390,195 @@
     ctx.beginPath(); ctx.arc(-6, -5, 3, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = '#3d2817'; ctx.beginPath(); ctx.arc(4, -9, 1.8, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = '#ff85a1'; ctx.beginPath(); ctx.arc(7, -6, 1.4, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawVillageBackground() {
+    if (!village) return;
+    const G = village.groundY;
+    const wallCols = ['#f0d3a2', '#d8dde6', '#f3cfb4'];
+    village.houses.forEach((house, i) => {
+      // Skip the back wall if the player has largely demolished the house.
+      let intact = 0;
+      for (let x = house.x; x < house.x + house.w; x++) {
+        if (getTile(x, G - 5) !== T.AIR) intact++;
+        if (getTile(x, G) !== T.AIR) intact++;
+      }
+      if (intact < 6) return;
+      const x = (house.x + 0.5) * TILE_SIZE;
+      const y = (G - 4) * TILE_SIZE;
+      const w = (house.w - 1) * TILE_SIZE;
+      const h = 4 * TILE_SIZE;
+      ctx.fillStyle = wallCols[i];
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = 'rgba(146,104,62,0.35)';
+      for (let row = 0; row < 4; row++) ctx.fillRect(x, y + row * TILE_SIZE, w, 2);
+      // Arched doorway drawn on the back wall (no text/labels).
+      const doorX = (house.doorX + 0.5) * TILE_SIZE;
+      ctx.fillStyle = '#8a5a34';
+      ctx.beginPath();
+      ctx.roundRect(doorX - 13, (G - 2) * TILE_SIZE - 8, 26, 2 * TILE_SIZE + 8, [13, 13, 0, 0]);
+      ctx.fill();
+      ctx.fillStyle = '#6e4525';
+      ctx.fillRect(doorX - 2, (G - 2) * TILE_SIZE - 4, 4, 2 * TILE_SIZE + 4);
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath(); ctx.arc(doorX + 7, (G - 1) * TILE_SIZE, 3, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Well body and farm fence are background decoration; movement stays flat.
+    const wellCx = (village.wellX + 0.5) * TILE_SIZE;
+    ctx.fillStyle = '#9aa5b1';
+    ctx.beginPath(); ctx.roundRect(wellCx - 30, (G - 1) * TILE_SIZE + 8, 60, 24, 8); ctx.fill();
+    ctx.fillStyle = '#6ec6ff';
+    ctx.beginPath(); ctx.ellipse(wellCx, (G - 1) * TILE_SIZE + 12, 24, 7, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#7c4e2a'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(wellCx, (G - 3) * TILE_SIZE + 8); ctx.lineTo(wellCx, (G - 1) * TILE_SIZE + 4); ctx.stroke();
+    ctx.fillStyle = '#b07a45';
+    ctx.beginPath(); ctx.roundRect(wellCx - 8, (G - 1) * TILE_SIZE - 8, 16, 13, 3); ctx.fill();
+
+    ctx.fillStyle = '#a9743f';
+    for (let x = village.farmX; x <= village.farmX + 3; x++) {
+      ctx.fillRect(x * TILE_SIZE + 3, (G - 1) * TILE_SIZE + 12, 5, 20);
+      ctx.fillRect(x * TILE_SIZE + 24, (G - 1) * TILE_SIZE + 12, 5, 20);
+    }
+    ctx.fillRect(village.farmX * TILE_SIZE, (G - 1) * TILE_SIZE + 18, 4 * TILE_SIZE, 5);
+  }
+
+  function drawVillager(v) {
+    const style = VILLAGER_STYLES[v.styleIndex];
+    const moving = Math.abs(v.vx) > 8 && v.onGround;
+    const bob = moving ? Math.abs(Math.sin(v.walkAnim)) * 1.6 : Math.sin(worldTime * 2.2 + v.styleIndex * 1.7) * 0.8;
+    const legSwing = moving ? Math.sin(v.walkAnim) * 4 : 0;
+    const hemSway = moving ? Math.sin(v.walkAnim) * 2 : Math.sin(worldTime * 2.2 + v.styleIndex) * 0.7;
+
+    ctx.save();
+    ctx.translate(v.x + v.w / 2, v.y + v.h);
+    ctx.scale(v.facing * 1.22, 1.22);
+    ctx.fillStyle = 'rgba(0,0,0,0.16)';
+    ctx.beginPath(); ctx.ellipse(0, 0, 11, 3, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.translate(0, -bob);
+
+    // Legs, boots and hats stay inside the 29x57 hitbox (drawn at 1.22x).
+    ctx.fillStyle = '#6b4a2f';
+    ctx.fillRect(-7 + legSwing * 0.45, -9, 6, 7);
+    ctx.fillRect(2 - legSwing * 0.45, -9, 6, 7);
+    ctx.fillStyle = '#4e3421';
+    ctx.beginPath(); ctx.roundRect(-8 + legSwing * 0.45, -4, 8, 4, 2); ctx.fill();
+    ctx.beginPath(); ctx.roundRect(1 - legSwing * 0.45, -4, 8, 4, 2); ctx.fill();
+
+    // Robe with a swaying hem.
+    ctx.fillStyle = style.robe;
+    ctx.beginPath();
+    ctx.moveTo(-8, -24);
+    ctx.lineTo(8, -24);
+    ctx.lineTo(11 + hemSway, -6);
+    ctx.quadraticCurveTo(0, -3.5, -11 + hemSway, -6);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = style.trim;
+    ctx.fillRect(-10 + hemSway * 0.6, -8, 20, 2.5);
+
+    if (style.apron) {
+      ctx.fillStyle = style.apron;
+      ctx.beginPath(); ctx.roundRect(-6, -23, 13, 15, 3); ctx.fill();
+    }
+    if (v.styleIndex === 0) {
+      ctx.fillStyle = '#ffbe37';
+      ctx.beginPath(); ctx.arc(4, -11, 3.4, 0, Math.PI * 2); ctx.fill();
+    }
+    if (v.styleIndex === 2) {
+      ctx.fillStyle = '#fff8dc';
+      ctx.beginPath(); ctx.roundRect(-2, -20, 11, 9, 2); ctx.fill();
+      ctx.strokeStyle = '#b49164'; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(3.5, -20); ctx.lineTo(3.5, -11); ctx.stroke();
+    }
+    if (v.styleIndex === 3) {
+      ctx.fillStyle = '#de9b4a';
+      ctx.beginPath(); ctx.ellipse(3, -13, 5, 3.4, 0, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Arms folded across the front.
+    ctx.strokeStyle = style.robe;
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(-8, -21); ctx.lineTo(7, -14); ctx.stroke();
+    ctx.strokeStyle = style.trim;
+    ctx.beginPath(); ctx.moveTo(8, -21); ctx.lineTo(-7, -14); ctx.stroke();
+    ctx.fillStyle = '#e8b88a';
+    ctx.beginPath(); ctx.arc(8, -14, 3, 0, Math.PI * 2); ctx.arc(-8, -14, 3, 0, Math.PI * 2); ctx.fill();
+
+    // Head: bald, long nose toward facing, joined brow, green eye.
+    ctx.fillStyle = '#e8b88a';
+    ctx.beginPath(); ctx.ellipse(-9, -29, 3, 4, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.roundRect(-9, -38, 18, 16, 6); ctx.fill();
+    ctx.fillStyle = '#dfa874';
+    ctx.beginPath(); ctx.roundRect(5, -29, 7, 10, 3); ctx.fill();
+    ctx.fillStyle = '#c98a5c';
+    ctx.beginPath(); ctx.ellipse(9, -19.5, 3, 2, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#523723';
+    ctx.beginPath(); ctx.roundRect(-7, -33.5, 15, 3.4, 2); ctx.fill();
+    if (v.blinkTimer > 0) {
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(2, -30, 4.5, 4.5);
+      ctx.fillStyle = '#369a52'; ctx.fillRect(3.4, -30, 2.6, 4.5);
+      ctx.fillStyle = '#232323'; ctx.fillRect(4.2, -29, 1.2, 2.6);
+    } else {
+      ctx.fillStyle = '#523723'; ctx.fillRect(2, -28.4, 4.5, 1.4);
+    }
+    ctx.fillStyle = 'rgba(255,130,150,0.5)';
+    ctx.beginPath(); ctx.ellipse(-4, -24.5, 3, 1.8, 0, 0, Math.PI * 2); ctx.fill();
+    if (style.glasses) {
+      ctx.strokeStyle = '#4a3423'; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(4.2, -27.8, 4.6, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(-0.4, -28.4); ctx.lineTo(-8, -29.4); ctx.stroke();
+    }
+
+    // Hats/accessories, kept within the hitbox height.
+    if (style.hat === 'straw') {
+      ctx.fillStyle = '#eec452';
+      ctx.beginPath(); ctx.ellipse(0, -37, 12, 3.2, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.roundRect(-7, -41, 14, 6, 3); ctx.fill();
+      ctx.fillStyle = '#8b5e2d'; ctx.fillRect(-7, -37.5, 14, 2.2);
+    } else if (style.hat === 'cap') {
+      ctx.fillStyle = '#4a4a54';
+      ctx.beginPath(); ctx.roundRect(-9, -40, 18, 6, 3); ctx.fill();
+      ctx.fillStyle = '#2f2f38'; ctx.fillRect(-9, -35.5, 18, 2.4);
+    } else if (style.hat === 'book') {
+      ctx.fillStyle = '#7050a0';
+      ctx.beginPath(); ctx.roundRect(-9, -40, 18, 6, 3); ctx.fill();
+    } else if (style.hat === 'chef') {
+      ctx.fillStyle = '#fffcf4';
+      ctx.beginPath();
+      ctx.arc(-6, -39, 5, 0, Math.PI * 2);
+      ctx.arc(0, -41, 6, 0, Math.PI * 2);
+      ctx.arc(6, -39, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath(); ctx.roundRect(-9, -39, 18, 5, 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawVillagerSpeech(v) {
+    if (!v.speech || v.speechTimer <= 0) return;
+    ctx.save();
+    ctx.font = 'bold 13px sans-serif';
+    const textW = ctx.measureText(v.speech).width;
+    const w = Math.min(230, textW + 22);
+    const h = 30;
+    const cx = v.x + v.w / 2;
+    const x = Math.max(4, Math.min(WORLD_W * TILE_SIZE - w - 4, cx - w / 2));
+    const y = v.y - h - 14;
+    ctx.fillStyle = 'rgba(255,255,255,0.96)';
+    ctx.strokeStyle = 'rgba(90,64,40,0.55)';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(x, y, w, h, 12); ctx.fill(); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - 6, y + h - 1);
+    ctx.lineTo(cx + 6, y + h - 1);
+    ctx.lineTo(cx, y + h + 8);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#4a3423';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(v.speech, x + w / 2, y + h / 2 + 0.5, w - 14);
     ctx.restore();
   }
 
@@ -2113,6 +2695,7 @@
     for (let attempt = 0; attempt < 24; attempt++) {
       const x = 5 + Math.floor(Math.random() * (WORLD_W - 10));
       if (Math.abs(x - spawnX) < 11) continue; // Keep starter house clear
+      if (isInVillageTile(x)) continue;        // Keep village paths clear
       if (Math.abs(x - ptx) < 4) continue;    // Don't pop right on top of player
 
       // Find surface grass
@@ -2351,7 +2934,8 @@
     saveGame(false);
     document.getElementById('titleOverlay').classList.add('hidden');
     updateHudStats(); renderHotbar();
-    showToast('ぼうけん しゅっぱつ！ ✨');
+    showToast(villageJustInstalled ? 'ひだりに むらが できたよ！ 🏡' : 'ぼうけん しゅっぱつ！ ✨');
+    villageJustInstalled = false;
   });
 
   document.getElementById('craftToggleBtn').addEventListener('click', () => {
@@ -2403,6 +2987,7 @@
     gamePaused = false; document.getElementById('menuOverlay').classList.add('hidden'); goHome();
   });
   document.getElementById('menuSaveBtn').addEventListener('click', () => { ensureAudio(); SFX.tap(); saveGame(true); });
+
   document.getElementById('menuResetAskBtn').addEventListener('click', () => { SFX.tap(); document.getElementById('confirmResetRow').classList.add('show'); });
   document.getElementById('confirmResetNo').addEventListener('click', () => { SFX.tap(); document.getElementById('confirmResetRow').classList.remove('show'); });
   document.getElementById('confirmResetYes').addEventListener('click', () => {
