@@ -12,7 +12,7 @@
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
 <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=2">
+<link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
 
@@ -65,7 +65,7 @@
   <div class="boss-track"><div class="boss-fill" id="bossFill"></div></div>
 </div>
 
-<!-- Toast -->
+<div id="saveWarning" class="save-warning hidden" role="alert"></div><!-- Toast -->
 <div id="toast"></div>
 
 <!-- Title Overlay -->
@@ -116,15 +116,22 @@
       </div>
       <button class="setting-btn" id="menuHomeBtn">🏠 おうちへ もどる</button>
       <button class="setting-btn" id="menuSaveBtn">💾 いま ほぞんする</button>
-      <button class="setting-btn danger" id="menuResetAskBtn">🌱 あたらしい せかいで あそぶ</button>
+      <button class="setting-btn" id="menuExportBtn">📋 セーブをコピーする（おとな用）</button>
+      <button class="setting-btn" id="menuImportBtn">📥 セーブをうつす（おとな用）</button>
+      <div class="save-transfer hidden" id="saveTransferBox">
+        <p class="save-transfer-help" id="saveTransferHelp"></p>
+        <textarea id="saveTransferText" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+        <button class="setting-btn" id="previewImportBtn">取り込む内容を確認</button><p class="save-preview hidden" id="importPreview"></p><button class="setting-btn danger hidden adult-hold" id="confirmImportBtn">大人専用：3秒長押しで上書き</button>
+      </div>
+      <button class="setting-btn" id="menuRestoreBtn">ひとつまえのセーブにもどす（おとな用）</button><div id="restoreBox" class="save-transfer hidden"><p>戻すセーブを選び、3秒長押ししてください。</p><div id="restoreList" class="restore-list"></div></div>      <button class="setting-btn danger" id="menuResetAskBtn">🌱 あたらしい せかいで あそぶ</button>
       <div class="confirm-row" id="confirmResetRow">
-        <button class="setting-btn danger" id="confirmResetYes">ほんとうに つくる</button>
+        <button class="setting-btn danger adult-hold" id="confirmResetYes">大人専用：3秒長押しで新しい世界にする</button>
         <button class="setting-btn" id="confirmResetNo">やめる</button>
       </div>
     </div>
   </div>
 </div>
 
-<script src="game.js?v=6"></script>
+<script src="game.js?v=14"></script>
 </body>
 </html>
