@@ -121,6 +121,7 @@ life_crystal: { name: 'ハートクリスタル', icon: '💖', type: 'life_crys
 crown: { name: 'おうかん', icon: '👑', type: 'summon' },
 // Raw materials & ores
 gel: { name: 'ジェル', icon: '🫧', type: 'mat' },
+bone: { name: 'ほね', icon: '🦴', type: 'mat' },
 mushroom: { name: 'ひかりきのこ', icon: '🍄', type: 'mat' },
 star: { name: 'ながれぼし', icon: '⭐', type: 'mat' },
 coal: { name: 'せきたん', icon: '⚫', type: 'mat' },
@@ -473,6 +474,7 @@ let villageJustInstalled = false;
 let treasureVaultVersion = 0;
 let saveDirty = false;
 let saveTimer = null;
+let saveSuspended = false;
 let activeCraftTab = 'hand';
 const player = {
 x: spawnX * TILE_SIZE,
@@ -512,6 +514,9 @@ let villagers = [];
 let drops = [];
 let particles = [];
 let projectiles = []; // Star sword fallen stars!
+let enemyProjectiles = []; // Skeleton arrows
+let zombieAnnounced = false;
+let skeletonAnnounced = false;
 let fallenStars = []; // Night sky falling stars!
 let clouds = [];
 let stars = [];
@@ -828,7 +833,8 @@ set(350,20,T.CHEST); set(346,24,T.TORCH); set(355,24,T.TORCH);
 function generateWorld() {
 world = Array.from({ length: WORLD_H }, () => new Uint8Array(WORLD_W));
 lightMap = Array.from({ length: WORLD_H }, () => new Uint8Array(WORLD_W));
-entities = []; drops = []; particles = []; projectiles = []; fallenStars = [];
+entities = []; drops = []; particles = []; projectiles = []; enemyProjectiles = []; fallenStars = [];
+zombieAnnounced = false; skeletonAnnounced = false;
 const baseSurface = 28;
 const heights = new Array(WORLD_W);
 for (let x = 0; x < WORLD_W; x++) {
@@ -1016,7 +1022,7 @@ inv = {
 pickaxe: 1, sword: 1,
 dirt: 12, stone: 10, wood: 10, planks: 8, brick: 4, stone_brick: 0,
 torch: 10, platform: 8, glass: 4, flower: 2, sunflower: 1, cloud: 2,
-apple: 3, gel: 2, mushroom: 0, star: 0, coal: 0,
+apple: 3, gel: 2, bone: 0, mushroom: 0, star: 0, coal: 0,
 copper_ore: 0, iron_ore: 0, silver_ore: 0, gold_ore: 0,
 copper_bar: 0, iron_bar: 0, silver_bar: 0, gold_bar: 0,
 ruby: 0, emerald: 0, diamond: 0, life_crystal: 0,
@@ -1108,6 +1114,62 @@ hurtTimer: 0,
 squash: 1,
 spawnCooldown: 3
 };
+}
+function isHostileKind(kind) {
+return kind === 'slime' || kind === 'boss' || kind === 'zombie' || kind === 'skeleton';
+}
+function makeZombie(x, y) {
+return {
+kind: 'zombie', name: 'ゾンビ',
+pal: { body: '#5da85f', dark: '#356b3d', hi: '#9ed69a' },
+x, y, w: 20, h: 34, vx: 0, vy: 0,
+hp: 6, maxHp: 6, facing: Math.random() < 0.5 ? -1 : 1,
+hopTimer: 1 + Math.random() * 2, hurtTimer: 0, squash: 1, walkAnim: Math.random() * 6.28
+};
+}
+function makeSkeleton(x, y) {
+return {
+kind: 'skeleton', name: 'スケルトン',
+pal: { body: '#f2ead8', dark: '#b8ab8d', hi: '#ffffff' },
+x, y, w: 20, h: 34, vx: 0, vy: 0,
+hp: 5, maxHp: 5, facing: Math.random() < 0.5 ? -1 : 1,
+hopTimer: 1 + Math.random() * 2, hurtTimer: 0, squash: 1, walkAnim: Math.random() * 6.28,
+shootCooldown: 1.4 + Math.random() * 1.2
+};
+}
+function hasLineOfSight(x1, y1, x2, y2) {
+const dist = Math.hypot(x2 - x1, y2 - y1);
+const steps = Math.max(1, Math.ceil(dist / 14));
+for (let i = 1; i < steps; i++) {
+const t = i / steps;
+if (isSolid(Math.floor((x1 + (x2 - x1) * t) / TILE_SIZE), Math.floor((y1 + (y2 - y1) * t) / TILE_SIZE))) return false;
+}
+return true;
+}
+function hurtPlayer(sourceX) {
+if (player.invuln > 0) return false;
+const pc = playerCenter();
+const dodgeChance = upgrades.armor * 0.14;
+player.invuln = 1.45;
+player.vy = -200;
+player.vx = (pc.x >= sourceX ? 1 : -1) * 160;
+if (Math.random() >= dodgeChance) {
+player.hp = Math.max(0, player.hp - 1);
+SFX.hurt();
+spawnParticles(pc.x, pc.y, '#ff8fa3', 8, 90);
+} else {
+SFX.tap();
+spawnParticles(pc.x, pc.y, '#ffe066', 6, 80);
+}
+if (player.hp <= 0) {
+player.hp = player.maxHp;
+player.x = spawnX * TILE_SIZE; player.y = (spawnY - 1) * TILE_SIZE;
+player.vx = 0; player.vy = 0;
+spawnSparkles(player.x + player.w/2, player.y + player.h/2, 20);
+showToast('おうちで おひるね して げんき！ 💤');
+}
+updateHudStats();
+return true;
 }
 // =========================================================
 // Village & Villagers
@@ -1521,7 +1583,7 @@ return {savedAt: Number.isFinite(d.savedAt) ? d.savedAt : null, chests};
 } catch (_) { return {savedAt: null, chests: null}; }
 }
 // One-time copies kept outside the rotating safety slots (migration
-// and dev-copy). They belong in the restore list too, with a label,
+// copies). They belong in the restore list too, with a label,
 // otherwise the pre-migration save cannot be brought back from the UI.
 const LEGACY_BACKUP_DEFS = [
 {suffix: '_backup_before_far_east', label: '360マスに広がる前の控え'},
@@ -1613,7 +1675,7 @@ return d;
 }
 function saveCurrentBeforeReplace(reason) {
 // A damaged or externally changed save must not be overwritten by stale RAM.
-if (saveBlocked) return false;
+if (saveBlocked || saveSuspended) return false;
 if (!saveGame(false)) return false;
 try { return makeBackup(localStorage.getItem(SAVE_KEY), reason); } catch (_) { return false; }
 }
@@ -1651,7 +1713,7 @@ return false;
 function saveGame(showMsg = false) {
 // During the dev save copy, pagehide/beforeunload/autosave must not
 // overwrite the just-copied production save with the old dev world.
-if (saveBlocked) return false;
+if (saveSuspended || saveBlocked) return false;
 if (!Array.isArray(world) || world.length !== WORLD_H) return false;
 try {
 const data = {
@@ -1750,7 +1812,7 @@ return JSON.stringify(data);
 }
 function importSaveTransfer(code) {
 const raw = decodeSaveTransfer(code);
-if (!raw || !validateSave(raw)) return false;
+if (!raw || !validateSave(raw) || saveSuspended) return false;
 if (saveBlocked) {
 // Rescue path, same as restore/reset: a damaged current save must
 // not make import impossible. Preserve it first (a still-valid
@@ -1765,7 +1827,7 @@ else if (current && !preserveUnreadable(current)) return false;
 return applySaveRaw(raw);
 }
 function scheduleSave(delay = 350) {
-if (saveBlocked) return;
+if (saveBlocked || saveSuspended) return;
 saveDirty = true;
 if (saveTimer) clearTimeout(saveTimer);
 saveTimer = setTimeout(() => { saveTimer = null; saveGame(false); }, delay);
@@ -1848,7 +1910,8 @@ if (entityOverlapsSolid(player)) {
 player.x = spawnX * TILE_SIZE;
 player.y = (spawnY - 1) * TILE_SIZE;
 }
-drops = []; particles = []; projectiles = []; fallenStars = [];
+drops = []; particles = []; projectiles = []; enemyProjectiles = []; fallenStars = [];
+zombieAnnounced = false; skeletonAnnounced = false;
 mining = {active:false, tx:-1, ty:-1, progress:0, pointerId:null};
 recountChests();
 computeLighting();
@@ -2023,7 +2086,7 @@ const reach = upgrades.sword >= 4 ? 72 : upgrades.sword >= 2 ? 62 : 54;
 const dmg = 1 + upgrades.sword;
 for (let i = entities.length - 1; i >= 0; i--) {
 const e = entities[i];
-if (e.kind !== 'slime' && e.kind !== 'boss') continue;
+if (!isHostileKind(e.kind)) continue;
 const ex = e.x + e.w / 2, ey = e.y + e.h / 2;
 if (Math.hypot(ex - pc.x, ey - pc.y) <= reach) {
 damageSlime(i, dmg, ex >= pc.x ? 1 : -1);
@@ -2036,8 +2099,8 @@ if (!e) return;
 const ex = e.x + e.w / 2, ey = e.y + e.h / 2;
 e.hp -= dmg;
 e.hurtTimer = 0.24;
-e.vx = dir * 180;
-e.vy = -170;
+e.vx = dir * ((e.kind === 'zombie' || e.kind === 'skeleton') ? 105 : 180);
+e.vy = (e.kind === 'zombie' || e.kind === 'skeleton') ? -90 : -170;
 e.squash = 1.4;
 SFX.boing();
 spawnParticles(ex, ey, e.pal.body, 9, 115);
@@ -2064,9 +2127,20 @@ return;
 }
 if (e.hp <= 0) {
 spawnSparkles(ex, ey, 10);
+if (e.kind === 'zombie') {
+spawnDrop(ex, ey, 'gel', 1);
+if (Math.random() < 0.55) spawnDrop(ex, ey, 'apple', 1);
+if (Math.random() < 0.3) spawnDrop(ex, ey, 'iron_ore', 1);
+showToast('ゾンビを たおしたよ！ 🧟');
+} else if (e.kind === 'skeleton') {
+spawnDrop(ex, ey, 'bone', Math.random() < 0.4 ? 2 : 1);
+if (Math.random() < 0.3) spawnDrop(ex, ey, 'iron_ore', 1);
+showToast('スケルトンを たおしたよ！ 💀');
+} else {
 spawnDrop(ex, ey, 'gel', 2);
 if (Math.random() < 0.45) spawnDrop(ex, ey, 'apple', 1);
 if (Math.random() < 0.35) spawnDrop(ex, ey, 'copper_ore', 1);
+}
 entities.splice(idx, 1);
 }
 }
@@ -2150,7 +2224,7 @@ if (tapped && near) { villagerTalk(v, false); return; }
 }
 for (const ent of entities) {
 const hitR = ent.kind === 'boss' ? 46 : 36;
-if ((ent.kind === 'slime' || ent.kind === 'boss') && Math.hypot(wx - (ent.x + ent.w/2), wy - (ent.y + ent.h/2)) < hitR) {
+if (isHostileKind(ent.kind) && Math.hypot(wx - (ent.x + ent.w/2), wy - (ent.y + ent.h/2)) < hitR) {
 doSwordSwing();
 return;
 }
@@ -2252,7 +2326,7 @@ if (ent.vx > 0) {
 const rightT = Math.floor((ent.x + ent.w - 0.01) / TILE_SIZE);
 for (let ty = topT; ty <= botT; ty++) {
 if (isSolid(rightT, ty)) {
-if (ent === player && ty === botT && !isSolid(rightT, ty - 1) && !isSolid(rightT, ty - 2) && ent.onGround) {
+if ((ent === player || ent.kind === 'zombie' || ent.kind === 'skeleton') && ty === botT && !isSolid(rightT, ty - 1) && !isSolid(rightT, ty - 2) && ent.onGround) {
 ent.y = ty * TILE_SIZE - ent.h;
 } else { ent.x = rightT * TILE_SIZE - ent.w; ent.vx = 0; }
 break;
@@ -2262,7 +2336,7 @@ break;
 const leftT = Math.floor((ent.x + 0.01) / TILE_SIZE);
 for (let ty = topT; ty <= botT; ty++) {
 if (isSolid(leftT, ty)) {
-if (ent === player && ty === botT && !isSolid(leftT, ty - 1) && !isSolid(leftT, ty - 2) && ent.onGround) {
+if ((ent === player || ent.kind === 'zombie' || ent.kind === 'skeleton') && ty === botT && !isSolid(leftT, ty - 1) && !isSolid(leftT, ty - 2) && ent.onGround) {
 ent.y = ty * TILE_SIZE - ent.h;
 } else { ent.x = (leftT + 1) * TILE_SIZE; ent.vx = 0; }
 break;
@@ -2416,7 +2490,7 @@ if (Math.random() < 0.6) spawnParticles(pr.x, pr.y, '#ffe066', 1, 25);
 let hit = false;
 for (let j = entities.length - 1; j >= 0; j--) {
 const e = entities[j];
-if ((e.kind === 'slime' || e.kind === 'boss') && Math.hypot(pr.x - (e.x+e.w/2), pr.y - (e.y+e.h/2)) < (e.kind === 'boss' ? 36 : 24)) {
+if (isHostileKind(e.kind) && Math.hypot(pr.x - (e.x+e.w/2), pr.y - (e.y+e.h/2)) < (e.kind === 'boss' ? 36 : 24)) {
 damageSlime(j, 6, pr.vx >= 0 ? 1 : -1);
 hit = true; break;
 }
@@ -2424,6 +2498,20 @@ hit = true; break;
 if (hit || pr.life <= 0 || isSolid(Math.floor(pr.x/TILE_SIZE), Math.floor(pr.y/TILE_SIZE))) {
 spawnSparkles(pr.x, pr.y, 6);
 projectiles.splice(i, 1);
+}
+}
+// Skeleton arrows: slow enough to dodge, stopped by walls.
+for (let i = enemyProjectiles.length - 1; i >= 0; i--) {
+const ar = enemyProjectiles[i];
+ar.life -= dt;
+ar.vy += 150 * dt;
+ar.x += ar.vx * dt; ar.y += ar.vy * dt;
+const pc0 = playerCenter();
+const hitPlayer = Math.abs(ar.x - pc0.x) < 15 && Math.abs(ar.y - pc0.y) < 22;
+if (hitPlayer) hurtPlayer(ar.x - ar.vx * 0.1);
+if (hitPlayer || ar.life <= 0 || isSolid(Math.floor(ar.x / TILE_SIZE), Math.floor(ar.y / TILE_SIZE))) {
+spawnParticles(ar.x, ar.y, '#e8dcc0', 5, 55);
+enemyProjectiles.splice(i, 1);
 }
 }
 // Drops with cozy magnet pull
@@ -2459,7 +2547,46 @@ e.squash += (1 - e.squash) * Math.min(1, dt * 8);
 if (e.hurtTimer > 0) e.hurtTimer -= dt;
 e.vy += 720 * dt; if (e.vy > 420) e.vy = 420;
 e.hopTimer -= dt;
-if (e.onGround) {
+if (e.kind === 'zombie' || e.kind === 'skeleton') {
+const ex = e.x + e.w / 2, ey = e.y + e.h / 2;
+const dx = pc.x - ex, dy = pc.y - ey;
+const dist = Math.hypot(dx, dy);
+if (e.kind === 'zombie' && !zombieAnnounced && dist < TILE_SIZE * 11) { zombieAnnounced = true; showToast('ゾンビが あらわれた！ 🧟'); }
+if (e.kind === 'skeleton' && !skeletonAnnounced && dist < TILE_SIZE * 11) { skeletonAnnounced = true; showToast('スケルトンが あらわれた！ 💀'); }
+if (e.shootCooldown > 0) e.shootCooldown -= dt;
+let moveDir = 0;
+if (e.kind === 'zombie') {
+// Keep home and the village safe: zombies prowl far from home and
+// will not follow the player back into the safe area.
+const tileX = Math.floor(ex / TILE_SIZE);
+const inSafeArea = Math.abs(tileX - spawnX) < 34 || isInVillageTile(tileX, Math.floor(ey / TILE_SIZE));
+if (!inSafeArea && dist < 320) moveDir = dx >= 0 ? 1 : -1;
+else if (e.hopTimer <= 0) { e.facing = Math.random() < 0.5 ? -1 : 1; e.hopTimer = 2 + Math.random() * 2; moveDir = e.facing; }
+else moveDir = e.facing;
+if (inSafeArea) moveDir = tileX < spawnX ? -1 : 1;
+e.facing = moveDir || e.facing;
+if (e.onGround) e.vx = moveDir * 42;
+} else {
+// Skeletons keep their distance underground and shoot arrows.
+if (dist < 150) moveDir = dx >= 0 ? -1 : 1;
+else if (dist > 230 && dist < 360) moveDir = dx >= 0 ? 1 : -1;
+else if (e.hopTimer <= 0) { e.facing = Math.random() < 0.5 ? -1 : 1; e.hopTimer = 2 + Math.random() * 2; }
+e.facing = dx >= 0 ? 1 : -1;
+if (e.onGround) e.vx = moveDir * 38;
+if (dist > 70 && dist < 320 && e.shootCooldown <= 0 && hasLineOfSight(ex, ey - 8, pc.x, pc.y)) {
+e.shootCooldown = 2.6;
+const speed = 195;
+const flight = Math.max(0.35, dist / speed);
+enemyProjectiles.push({
+x: ex + e.facing * 14, y: ey - 8,
+vx: dx / flight, vy: dy / flight - 75 * flight,
+life: 2.4
+});
+SFX.sword();
+}
+}
+e.walkAnim += Math.abs(e.vx) > 4 && e.onGround ? dt * 7 : dt * 1.5;
+} else if (e.onGround) {
 e.vx *= 0.8;
 if (e.hopTimer <= 0) {
 if (e.kind === 'boss') {
@@ -2480,32 +2607,10 @@ e.vx = e.facing * 50; e.vy = -170; e.squash = 1.2; e.hopTimer = 1.6 + Math.rando
 }
 moveWithCollisions(e, dt);
 if (e.spawnCooldown > 0) e.spawnCooldown -= dt;
-if ((e.kind === 'slime' || e.kind === 'boss') && player.invuln <= 0 && e.hurtTimer <= 0) {
+if (isHostileKind(e.kind) && player.invuln <= 0 && e.hurtTimer <= 0) {
 const hit = !(player.x + player.w < e.x + 3 || player.x > e.x + e.w - 3 ||
 player.y + player.h < e.y + 3 || player.y > e.y + e.h - 3);
-if (hit) {
-// Armor reduces chance of taking damage (super kid-friendly!)
-const dodgeChance = upgrades.armor * 0.14;
-player.invuln = 1.45;
-player.vy = -200;
-player.vx = (pc.x >= e.x + e.w/2 ? 1 : -1) * 160;
-if (Math.random() >= dodgeChance) {
-player.hp = Math.max(0, player.hp - 1);
-SFX.hurt();
-spawnParticles(pc.x, pc.y, '#ff8fa3', 8, 90);
-} else {
-SFX.tap();
-spawnParticles(pc.x, pc.y, '#ffe066', 6, 80);
-}
-if (player.hp <= 0) {
-player.hp = player.maxHp;
-player.x = spawnX * TILE_SIZE; player.y = (spawnY - 1) * TILE_SIZE;
-player.vx = 0; player.vy = 0;
-spawnSparkles(player.x + player.w/2, player.y + player.h/2, 20);
-showToast('おうちで おひるね して げんき！ 💤');
-}
-updateHudStats();
-}
+if (hit) hurtPlayer(e.x + e.w / 2);
 }
 }
 updateVillagers(dt);
@@ -2514,13 +2619,16 @@ if (entities.length < 9 && Math.random() < dt * 0.14) {
 const pty = Math.floor(pc.y / TILE_SIZE);
 const ptx = Math.floor(pc.x / TILE_SIZE);
 if (pty >= 34) {
-// Gentle underground cave slime spawn!
-for (let a = 0; a < 10; a++) {
-const sx = ptx + (Math.random() < 0.5 ? -1 : 1) * (6 + Math.floor(Math.random() * 10));
+// Underground: skeletons appear in caves, alongside cave slimes.
+const skeletonCount = entities.filter(e => e.kind === 'skeleton').length;
+const wantSkeleton = skeletonCount < 2 && Math.random() < 0.5;
+for (let a = 0; a < 12; a++) {
+const sx = ptx + (Math.random() < 0.5 ? -1 : 1) * (7 + Math.floor(Math.random() * 10));
 const sy = pty + Math.floor((Math.random() - 0.5) * 8);
-if (sx > 3 && sx < WORLD_W - 4 && sy > 32 && sy < WORLD_H - 3 &&
+if (sx > 3 && sx < WORLD_W - 4 && sy > 34 && sy < WORLD_H - 3 &&
 getTile(sx, sy) === T.AIR && getTile(sx, sy - 1) === T.AIR && isSolid(sx, sy + 1)) {
-entities.push(makeSlime(sx * TILE_SIZE, sy * TILE_SIZE, Math.random() < 0.5 ? 'blue' : 'pink'));
+if (wantSkeleton) entities.push(makeSkeleton(sx * TILE_SIZE + 6, sy * TILE_SIZE - 2));
+else entities.push(makeSlime(sx * TILE_SIZE, sy * TILE_SIZE, Math.random() < 0.5 ? 'blue' : 'pink'));
 break;
 }
 }
@@ -2528,8 +2636,12 @@ break;
 const side = Math.random() < 0.5 ? -1 : 1;
 const tx = Math.max(4, Math.min(WORLD_W - 5, ptx + side * (16 + Math.floor(Math.random() * 10))));
 const sy = findSurfaceY(tx);
+const zombieCount = entities.filter(e => e.kind === 'zombie').length;
+const farFromHome = Math.abs(tx - spawnX) >= 55;
 if (isInVillageTile(tx, sy)) {
 // Keep the village peaceful: no ambient spawns inside it.
+} else if (farFromHome && zombieCount < 2 && Math.random() < (isNight() ? 0.6 : 0.35)) {
+entities.push(makeZombie(tx * TILE_SIZE + 6, sy * TILE_SIZE - 34));
 } else if (Math.random() < 0.3) entities.push(makeBunny(tx * TILE_SIZE, (sy - 1) * TILE_SIZE));
 else entities.push(makeSlime(tx * TILE_SIZE, (sy - 1) * TILE_SIZE, ['green','blue','pink'][Math.floor(Math.random()*3)]));
 }
@@ -2689,6 +2801,15 @@ ctx.fill();
 ctx.font = '20px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
 fallenStars.forEach(fs => ctx.fillText('⭐', fs.x, fs.y));
 projectiles.forEach(pr => ctx.fillText('🌟', pr.x, pr.y));
+enemyProjectiles.forEach(ar => {
+const ang = Math.atan2(ar.vy, ar.vx);
+ctx.save(); ctx.translate(ar.x, ar.y); ctx.rotate(ang);
+ctx.strokeStyle = '#8a5a34'; ctx.lineWidth = 2.5;
+ctx.beginPath(); ctx.moveTo(-11, 0); ctx.lineTo(9, 0); ctx.stroke();
+ctx.fillStyle = '#d9dee6'; ctx.beginPath(); ctx.moveTo(13, 0); ctx.lineTo(7, -3.5); ctx.lineTo(7, 3.5); ctx.closePath(); ctx.fill();
+ctx.fillStyle = '#ffffff'; ctx.fillRect(-12, -3, 5, 2.5); ctx.fillRect(-12, 0.5, 5, 2.5);
+ctx.restore();
+});
 // Drops
 drops.forEach(d => {
 const by = d.y + Math.sin(d.bob) * 3;
@@ -2696,7 +2817,7 @@ const def = ITEM_DEFS[d.item];
 if (def && def.tile !== undefined) ctx.drawImage(getTileSprite(def.tile), d.x - 8, by - 8, 16, 16);
 else { ctx.font = '16px sans-serif'; ctx.fillText(def ? def.icon : '⭐', d.x, by); }
 });
-entities.forEach(e => { if (e.kind === 'boss') drawKingSlime(e); else if (e.kind === 'slime') drawSlime(e); else drawBunny(e); });
+entities.forEach(e => { if (e.kind === 'boss') drawKingSlime(e); else if (e.kind === 'slime') drawSlime(e); else if (e.kind === 'zombie') drawZombie(e); else if (e.kind === 'skeleton') drawSkeleton(e); else drawBunny(e); });
 villagers.forEach(drawVillager);
 drawPlayer();
 villagers.forEach(drawVillagerSpeech);
@@ -2771,6 +2892,96 @@ ctx.beginPath(); ctx.arc(0, -6, 12, Math.PI, 0, false); ctx.lineTo(12, -1); ctx.
 ctx.fillStyle = s.pal.hi; ctx.beginPath(); ctx.ellipse(-4, -12, 4, 2.2, -0.4, 0, Math.PI * 2); ctx.fill();
 ctx.fillStyle = '#2d1c12'; ctx.beginPath(); ctx.arc(-4, -6, 2.2, 0, Math.PI * 2); ctx.arc(4, -6, 2.2, 0, Math.PI * 2); ctx.fill();
 ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(-4.7, -6.7, 0.9, 0, Math.PI * 2); ctx.arc(3.3, -6.7, 0.9, 0, Math.PI * 2); ctx.fill();
+ctx.restore();
+}
+function drawZombie(z) {
+const hurt = z.hurtTimer > 0;
+const legSwing = Math.sin(z.walkAnim) * 4;
+const bob = Math.abs(Math.sin(z.walkAnim)) * 1.4;
+ctx.save(); ctx.translate(z.x + z.w / 2, z.y + z.h); ctx.scale(z.facing, 1);
+ctx.fillStyle = 'rgba(0,0,0,0.18)'; ctx.beginPath(); ctx.ellipse(0, 0, 12, 3, 0, 0, Math.PI * 2); ctx.fill();
+ctx.translate(0, -bob);
+// Legs and shoes
+ctx.fillStyle = hurt ? '#ffffff' : '#3b4a8f';
+ctx.fillRect(-7 + legSwing * 0.5, -12, 6, 10);
+ctx.fillRect(1 - legSwing * 0.5, -12, 6, 10);
+ctx.fillStyle = '#4a3428';
+ctx.fillRect(-8 + legSwing * 0.5, -3, 8, 3);
+ctx.fillRect(0 - legSwing * 0.5, -3, 8, 3);
+// Blocky teal shirt
+ctx.fillStyle = hurt ? '#ffffff' : '#2e8f86';
+ctx.fillRect(-8, -24, 16, 13);
+ctx.fillStyle = hurt ? '#ffffff' : '#25736c';
+ctx.fillRect(-8, -14, 16, 3);
+// Arms stretched forward, zombie-style
+ctx.fillStyle = hurt ? '#ffffff' : '#5da85f';
+ctx.fillRect(5, -22, 15, 5);
+ctx.fillRect(5, -16, 13, 5);
+ctx.fillStyle = hurt ? '#ffffff' : '#4c9450';
+ctx.fillRect(18, -22, 4, 5); ctx.fillRect(16, -16, 4, 5);
+// Square green head
+ctx.fillStyle = hurt ? '#ffffff' : '#65b367';
+ctx.fillRect(-8, -36, 16, 13);
+ctx.fillStyle = hurt ? '#ffffff' : '#4c9450';
+ctx.fillRect(-8, -36, 16, 3);
+// Sleepy dark eyes and small mouth (cute, not gory)
+ctx.fillStyle = '#20301f';
+ctx.fillRect(1, -29, 3, 4); ctx.fillRect(-6, -29, 3, 4);
+ctx.fillRect(0, -25, 5, 2);
+ctx.restore();
+}
+function drawSkeleton(sk) {
+const hurt = sk.hurtTimer > 0;
+const bone = hurt ? '#ffffff' : '#f2ead8';
+const shade = hurt ? '#ffffff' : '#c9bb9c';
+const legSwing = Math.sin(sk.walkAnim) * 4;
+const bob = Math.abs(Math.sin(sk.walkAnim)) * 1.2;
+const aiming = sk.shootCooldown < 0.55;
+ctx.save(); ctx.translate(sk.x + sk.w / 2, sk.y + sk.h); ctx.scale(sk.facing, 1);
+ctx.fillStyle = 'rgba(0,0,0,0.18)'; ctx.beginPath(); ctx.ellipse(0, 0, 11, 3, 0, 0, Math.PI * 2); ctx.fill();
+ctx.translate(0, -bob);
+// Thin legs
+ctx.strokeStyle = bone; ctx.lineWidth = 4; ctx.lineCap = 'round';
+ctx.beginPath(); ctx.moveTo(-3, -12); ctx.lineTo(-4 + legSwing * 0.6, -2); ctx.stroke();
+ctx.beginPath(); ctx.moveTo(3, -12); ctx.lineTo(4 - legSwing * 0.6, -2); ctx.stroke();
+// Spine and ribs
+ctx.strokeStyle = bone; ctx.lineWidth = 3;
+ctx.beginPath(); ctx.moveTo(0, -24); ctx.lineTo(0, -11); ctx.stroke();
+ctx.lineWidth = 2.5;
+for (let i = 0; i < 3; i++) {
+ctx.beginPath(); ctx.moveTo(-7, -22 + i * 4); ctx.quadraticCurveTo(0, -19 + i * 4, 7, -22 + i * 4); ctx.stroke();
+}
+// Arms: front arm holds the bow up when aiming
+ctx.strokeStyle = bone; ctx.lineWidth = 3.5;
+ctx.beginPath(); ctx.moveTo(2, -22); ctx.lineTo(aiming ? 13 : 9, aiming ? -21 : -14); ctx.stroke();
+ctx.beginPath(); ctx.moveTo(-2, -22); ctx.lineTo(aiming ? 4 : -7, aiming ? -20 : -14); ctx.stroke();
+// Bow
+const bowX = aiming ? 15 : 11, bowY = aiming ? -21 : -15;
+ctx.strokeStyle = '#8a5a34'; ctx.lineWidth = 2.5;
+ctx.beginPath(); ctx.arc(bowX - 4, bowY, 10, -1.15, 1.15); ctx.stroke();
+ctx.strokeStyle = '#e8e2d2'; ctx.lineWidth = 1.2;
+ctx.beginPath();
+ctx.moveTo(bowX - 4 + Math.cos(-1.15) * 10, bowY + Math.sin(-1.15) * 10);
+ctx.lineTo(bowX - 4 + Math.cos(1.15) * 10, bowY + Math.sin(1.15) * 10);
+ctx.stroke();
+if (aiming) {
+ctx.strokeStyle = '#8a5a34'; ctx.lineWidth = 2;
+ctx.beginPath(); ctx.moveTo(bowX - 8, bowY); ctx.lineTo(bowX + 8, bowY); ctx.stroke();
+ctx.fillStyle = '#d9dee6'; ctx.beginPath(); ctx.moveTo(bowX + 12, bowY); ctx.lineTo(bowX + 7, bowY - 3); ctx.lineTo(bowX + 7, bowY + 3); ctx.closePath(); ctx.fill();
+}
+// Skull
+ctx.fillStyle = bone;
+ctx.fillRect(-8, -37, 16, 12);
+ctx.fillRect(-5, -25, 10, 4);
+ctx.fillStyle = shade;
+ctx.fillRect(-8, -37, 16, 2.5);
+// Big dark eye sockets, nose and teeth
+ctx.fillStyle = '#2b2620';
+ctx.fillRect(-6, -32, 4.5, 5); ctx.fillRect(1.5, -32, 4.5, 5);
+ctx.beginPath(); ctx.moveTo(0, -28); ctx.lineTo(-1.8, -25); ctx.lineTo(1.8, -25); ctx.closePath(); ctx.fill();
+ctx.fillRect(-4, -23.5, 8, 1.4);
+ctx.fillStyle = bone;
+ctx.fillRect(-2.4, -23.5, 1.2, 2.2); ctx.fillRect(0.6, -23.5, 1.2, 2.2);
 ctx.restore();
 }
 function drawBunny(b) {
